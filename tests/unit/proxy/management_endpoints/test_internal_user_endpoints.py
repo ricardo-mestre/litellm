@@ -918,6 +918,124 @@ async def test_get_users_redacts_scim_enterprise_metadata(mocker):
     assert "scim_enterprise" not in (listed.metadata or {})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_user_ids", [None, [], ()])
+async def test_get_user_key_counts_returns_empty_without_querying_for_no_users(empty_user_ids):
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(return_value=[])
+    mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(return_value=0)
+
+    assert await get_user_key_counts(mock_prisma_client, empty_user_ids) == {}
+    mock_prisma_client.db.litellm_verificationtoken.group_by.assert_not_awaited()
+    mock_prisma_client.db.litellm_verificationtoken.count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_user_key_counts_batches_users_in_single_group_by_query():
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(
+        return_value=[
+            {"user_id": "user-a", "_count": {"user_id": 3}},
+            {"user_id": "user-c", "_count": {"user_id": 1}},
+            {"user_id": "user-d"},
+            {"user_id": None, "_count": {"user_id": 9}},
+        ]
+    )
+    mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(
+        side_effect=AssertionError("per-user count() must not be called")
+    )
+
+    result = await get_user_key_counts(
+        mock_prisma_client,
+        ["user-a", "user-b", "user-c", "user-d", "user-a"],
+    )
+
+    assert result == {"user-a": 3, "user-b": 0, "user-c": 1, "user-d": 0}
+    mock_prisma_client.db.litellm_verificationtoken.group_by.assert_awaited_once_with(
+        by=["user_id"],
+        where={
+            "user_id": {"in": ["user-a", "user-b", "user-c", "user-d"]},
+            "OR": [
+                {"team_id": None},
+                {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
+            ],
+        },
+        count={"user_id": True},
+    )
+    mock_prisma_client.db.litellm_verificationtoken.count.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_user_key_counts_chunks_large_user_id_lists():
+    from litellm.proxy.management_endpoints.internal_user_endpoints import get_user_key_counts
+    from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
+
+    user_ids = [f"user-{i}" for i in range(IN_LIST_CHUNK_SIZE + 1)]
+    seen_chunks: list[list[str]] = []
+
+    async def fake_group_by(**kwargs):
+        chunk = kwargs["where"]["user_id"]["in"]
+        seen_chunks.append(chunk)
+        return [{"user_id": chunk[0], "_count": {"user_id": 2}}]
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(side_effect=fake_group_by)
+
+    result = await get_user_key_counts(mock_prisma_client, user_ids)
+
+    assert [len(chunk) for chunk in seen_chunks] == [IN_LIST_CHUNK_SIZE, 1]
+    assert result["user-0"] == 2
+    assert result[f"user-{IN_LIST_CHUNK_SIZE}"] == 2
+    assert result["user-1"] == 0
+    assert len(result) == IN_LIST_CHUNK_SIZE + 1
+
+
+@pytest.mark.asyncio
+async def test_get_users_populates_key_counts_in_one_group_by_query(mocker):
+    user_rows = []
+    for user_id in ("user-with-keys", "user-without-keys", "user-with-one-key"):
+        row = MagicMock()
+        row.user_id = user_id
+        row.model_dump.return_value = {
+            "user_id": user_id,
+            "user_email": f"{user_id}@example.com",
+            "user_role": "internal_user",
+        }
+        user_rows.append(row)
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=user_rows)
+    mock_prisma_client.db.litellm_usertable.count = AsyncMock(return_value=len(user_rows))
+    mock_prisma_client.db.litellm_verificationtoken.group_by = AsyncMock(
+        return_value=[
+            {"user_id": "user-with-keys", "_count": {"user_id": 4}},
+            {"user_id": "user-with-one-key", "_count": {"user_id": 1}},
+        ]
+    )
+    mock_prisma_client.db.litellm_verificationtoken.count = AsyncMock(
+        side_effect=AssertionError("per-user count() must not be called")
+    )
+    mocker.patch(  # test-quality-ok: /user/list reads prisma_client off proxy_server at call time
+        "litellm.proxy.proxy_server.prisma_client", mock_prisma_client
+    )
+
+    admin_key = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    response = await get_users(page=1, page_size=50, user_api_key_dict=admin_key, organization_ids=None)
+
+    assert [(u.user_id, u.key_count) for u in response["users"]] == [
+        ("user-with-keys", 4),
+        ("user-without-keys", 0),
+        ("user-with-one-key", 1),
+    ]
+    mock_prisma_client.db.litellm_verificationtoken.group_by.assert_awaited_once()
+    mock_prisma_client.db.litellm_verificationtoken.count.assert_not_awaited()
+
+
 def test_validate_sort_params():
     """
     Test that validate_sort_params returns None if sort_by is None
@@ -2485,13 +2603,13 @@ def test_get_users_search_matches_user_id_email_or_alias(mocker):
         count_wheres.append(kwargs["where"])
         return 1
 
-    async def mock_key_count(*args, **kwargs):
-        return 0
+    async def mock_key_group_by(*args, **kwargs):
+        return []
 
     mock_prisma_client = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_many = mock_find_many
     mock_prisma_client.db.litellm_usertable.count = mock_count
-    mock_prisma_client.db.litellm_verificationtoken.count = mock_key_count
+    mock_prisma_client.db.litellm_verificationtoken.group_by = mock_key_group_by
     mocker.patch(  # test-quality-ok: /user/list reads prisma_client off proxy_server at call time
         "litellm.proxy.proxy_server.prisma_client", mock_prisma_client
     )

@@ -18,6 +18,7 @@ import json
 import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
@@ -119,7 +120,7 @@ from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
     rebase_budget_limits_update,
 )
-from litellm.repositories.chunked_in import find_many_in, update_many_in
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in, update_many_in
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -2589,41 +2590,53 @@ async def bulk_user_update(
     )
 
 
+class _UserIdKeyCount(TypedDict):
+    user_id: ReadOnly[int]
+
+
+class _UserIdGroupRow(TypedDict, total=False):
+    user_id: ReadOnly[str | None]
+    _count: ReadOnly[_UserIdKeyCount | None]
+
+
 async def get_user_key_counts(
     prisma_client: "PrismaClient | None",
-    user_ids: list[str] | None = None,
+    user_ids: Sequence[str] | None = None,
 ) -> Mapping[str, int]:
-    """
-    Helper function to get the count of keys for each user using Prisma's count method.
-
-    Args:
-        prisma_client: The Prisma client instance
-        user_ids: List of user IDs to get key counts for
-
-    Returns:
-        Dictionary mapping user_id to key count
-    """
+    """Return non-UI-session virtual key counts per user via chunked Prisma group_by queries."""
     from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 
-    if not user_ids or len(user_ids) == 0:
+    if not user_ids:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
-            where={
-                "user_id": user_id,
-                "OR": [
-                    {"team_id": None},
-                    {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
-                ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+    unique_user_ids: Final = tuple(dict.fromkeys(user_ids))
+    token_table: Final = _verification_token_table(prisma_client)
+    chunk_results: Final = tuple(
+        [
+            cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+                "Sequence[_UserIdGroupRow]",
+                await token_table.group_by(
+                    by=["user_id"],
+                    where={
+                        # bounded-ok: chunked to IN_LIST_CHUNK_SIZE to stay below Postgres's bind-parameter cap
+                        "user_id": {"in": list(unique_user_ids[start : start + IN_LIST_CHUNK_SIZE])},
+                        "OR": [
+                            {"team_id": None},
+                            {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
+                        ],
+                    },
+                    count={"user_id": True},
+                ),
+            )
+            for start in range(0, len(unique_user_ids), IN_LIST_CHUNK_SIZE)
+        ]
+    )
+    counts_by_user: Final = {
+        row_user_id: count_block.get("user_id", 0)
+        for row in chain.from_iterable(chunk_results)
+        if (row_user_id := row.get("user_id")) is not None and (count_block := row.get("_count")) is not None
+    }
+    return {user_id: counts_by_user.get(user_id, 0) for user_id in unique_user_ids}
 
 
 def _validate_sort_params(
